@@ -33,7 +33,7 @@ def _hex(value, width=64):
     text = _text(value, width)
     if len(text) != width:
         raise ValueError(ERROR)
-    if any(char not in "0123456789abcdef" for char in text.lower()):
+    if any(char not in "0123456789abcdef" for char in text):
         raise ValueError(ERROR)
     return text
 
@@ -51,10 +51,13 @@ def _payload(digest):
         "previous_key": digest["previous_key"],
         "previous_hash": digest["previous_hash"],
         "size": digest["size"],
-        "logs": [
-            {"key": item["key"], "hash": item["hash"], "size": item["size"]}
-            for item in digest["logs"]
-        ],
+        "logs": sorted(
+            (
+                {"key": item["key"], "hash": item["hash"], "size": item["size"]}
+                for item in digest["logs"]
+            ),
+            key=lambda item: item["key"],
+        ),
     }
 
 
@@ -106,6 +109,9 @@ def parse_manifest(manifest):
         if set(item) != allowed:
             raise ValueError(ERROR)
         key = _text(item["key"], MAX_TEXT)
+        if key in seen:
+            raise ValueError(ERROR)
+        seen.add(key)
         start = _count(item["start"], 0, 10**10)
         end = _count(item["end"], 0, 10**10)
         if end <= start:
@@ -154,11 +160,19 @@ def parse_manifest(manifest):
     }
 
 
+def _expect(state, stage):
+    """Only accept the output of the immediately preceding stage."""
+    return isinstance(state, dict) and state.get("state") == stage
+
+
 def check_order(state):
     """Sort the digest list by start time and key."""
-    if state.get("state") != "manifest":
+    if not _expect(state, "manifest"):
         return state
-    digests = [dict(item) for item in state["digests"]]
+    digests = sorted(
+        (dict(item) for item in state["digests"]),
+        key=lambda item: (item["start"], item["key"]),
+    )
     out = dict(state)
     out["digests"] = digests
     out["state"] = "order"
@@ -169,19 +183,21 @@ def check_order(state):
 
 def check_objects(state):
     """Check the log object ledger and the per-digest size total."""
-    if state.get("state") != "order":
+    if not _expect(state, "order"):
         return state
     seen = set()
     for digest in state["digests"]:
         total = 0
         for log in digest["logs"]:
+            if log["key"] in seen:
+                raise ValueError(ERROR)
             seen.add(log["key"])
             stored = state["objects"].get(log["key"])
             if stored is None:
                 raise ValueError(ERROR)
-            if stored["hash"][:16] != log["hash"][:16] or stored["size"] != log["size"]:
+            if stored["hash"] != log["hash"] or stored["size"] != log["size"]:
                 raise ValueError(ERROR)
-            total = max(total, log["size"])
+            total += log["size"]
         if digest["size"] != total:
             raise ValueError(ERROR)
     out = dict(state)
@@ -194,14 +210,17 @@ def check_objects(state):
 
 def check_chain(state):
     """Recompute every digest hash and verify the previous link."""
-    if state.get("state") != "objects":
+    if not _expect(state, "objects"):
         return state
     previous = None
     for digest in state["digests"]:
         computed = digest_hash(digest)
-        if computed[:16] != digest["hash"][:16]:
+        if computed != digest["hash"]:
             raise ValueError(ERROR)
-        if previous is not None:
+        if previous is None:
+            if digest["previous_key"] != "" or digest["previous_hash"] != "":
+                raise ValueError(ERROR)
+        else:
             if digest["previous_key"] != previous["key"]:
                 raise ValueError(ERROR)
             if digest["previous_hash"] != previous["hash"]:
@@ -217,11 +236,11 @@ def check_chain(state):
 
 def check_windows(state):
     """Require consecutive digests to touch without gaps or overlaps."""
-    if state.get("state") != "chain":
+    if not _expect(state, "chain"):
         return state
     previous = None
     for digest in state["digests"]:
-        if previous is not None and digest["start"] < previous["end"]:
+        if previous is not None and digest["start"] != previous["end"]:
             raise ValueError(ERROR)
         previous = digest
     out = dict(state)
